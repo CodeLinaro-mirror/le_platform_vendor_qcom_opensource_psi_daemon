@@ -83,17 +83,18 @@ static const char* const zone_names[ZONE_MAX] = {
 #define ZONEINFO_PATH   "/proc/zoneinfo"
 #define VMSTAT_PATH     "/proc/vmstat"
 #define PSI_MEMORY_PATH "/proc/pressure/memory"
-
 #define WAKE_LOCK_PATH   "/sys/power/wake_lock"
 #define WAKE_UNLOCK_PATH "/sys/power/wake_unlock"
 #define WAKELOCK_STR     "psi_daemon_lock"
 #define WAKEUNLOCK_STR   WAKELOCK_STR
 
+#define ZONE_BALANCE_DT_PATH    "/proc/device-tree/soc/virtio_mem_device/qcom,qvm-zone-balance"
+
 /* memory plugin size defaults (in MBs)*/
 #define DEFAULT_PLUGIN_RESOLUTION_MB    (4)
 #define DEFAULT_MAX_MEMORY_PLUGIN_MB    (256)
 
-#define MAX_UNPLUG_RETRY                (2)
+#define MAX_UNPLUG_RETRY                (10)
 
 enum psi_stall_type {
     PSI_SOME,
@@ -171,8 +172,12 @@ int32_t psi_epollfd = -1;
 
 struct timespec last_remove_time;
 
-/* disallow memblock addition witin 2s after the last memblock remove (window) */
-static const uint32_t HOLD_OFF_AFTER_REMOVE_MS = 2000;
+/*
+ * Hold-off window after a memblock remove.  Scaled dynamically by
+ * get_holdoff_ms_after_remove() based on how many blocks were removed;
+ * this variable tracks the value used for the most recent removal.
+ */
+static uint32_t last_remove_holdoff_ms = 2000;
 
 #define EXP_1S_10S      0.9048F     /* 1/exp(1s/10s) */
 #define EXP_1S_60S      0.9834F     /* 1/exp(1s/60s) */
@@ -192,12 +197,35 @@ std::atomic<bool> wait_in_progress(false);
 uint64_t movable_pgalloc_last_unplug;
 
 /* default wait time for pressure to be idle (in seconds) */
-#define IDLE_WAIT_TIME_S    3
+/*
+ * Base idle wait before attempting unplug.  The actual wait is computed
+ * adaptively by get_idle_wait_time_s() based on how many blocks are
+ * currently plugged: a heavier usecase plugs more blocks and warrants a
+ * longer observation window before we conclude it has ended.
+ */
+#define IDLE_WAIT_TIME_S_BASE  3
+#define IDLE_WAIT_TIME_S_MED   8
+#define IDLE_WAIT_TIME_S_HEAVY 15
+
+/* Maximum blocks to unplug in a single cycle to avoid large sudden drops */
+#define MAX_BLOCKS_PER_UNPLUG_CYCLE  5
+
+/* Settling time between consecutive single-block removals (seconds) */
+#define UNPLUG_SETTLE_TIME_S    1
 
 /* The retry timer is for retrying unplug procedure if there are still
  * blocks present after the current unplug procedure.
  * */
 #define RETRY_WAIT_TIME_S   1
+
+/*
+ * minimum Movable zone managed memory to be persistent always (in MBs).
+ * This value is obtained from target specific compile flag.
+ * Reset it to 0 if flag isn't defined.
+ */
+#ifndef MIN_MOVABLE_SIZE_PERSISTENT_MB
+#define MIN_MOVABLE_SIZE_PERSISTENT_MB   0
+#endif
 
 /* stall tracking window size, 50ms*/
 static int PSI_WINDOW_SIZE_US = (50 * US_PER_MS);
@@ -757,6 +785,10 @@ int __weak get_kernel_plugin_count(size_t __unused *count) {
     return -ENOTTY;
 }
 
+int __weak get_total_block_plugin_count(size_t __unused *count) {
+    return -ENOTTY;
+}
+
 static uint64_t get_memsnap_and_total_free(struct memory_snapshot *mem_snap)
 {
     uint64_t free;
@@ -770,16 +802,113 @@ static uint64_t get_memsnap_and_total_free(struct memory_snapshot *mem_snap)
     *
     * Discount inactive anon by a factor of 2 assuming a compression ratio
     * of 50% with zram.
-    *
-    * Free pages in the normal zone are ignored; lowmem_reserve is assumed
-    * to prohibit fallback from movable to normal zone.
     */
     free = mem_snap->movable_free_kb +
 	    mem_snap->movable_inactive_file_kb;
+
     free += std::min(mem_snap->swap_free_kb, mem_snap->movable_inactive_anon_kb) *
             ZRAM_COMPRESSION_RATIO_PCT / 100;
 
+    /*
+     * include  Normal free as well which can be used to host active pages
+     * from Movable zone for unplug.
+     */
+    if (mem_snap->swap_free_kb && mem_snap->normal_free_kb > resolution * SIZE_1KB)
+        free += (mem_snap->normal_free_kb);
+
     return free;
+}
+
+static inline int64_t get_movable_zspage_nr()
+{
+    char *buf;
+    uint64_t movable_nr_zspages;
+
+    pthread_mutex_lock(&fileread_buffer_mutex);
+    buf = get_zoneinfo();
+    if (!buf)
+        goto err;
+
+    if (parse_zone_field(buf, zone_names[ZONE_MOVABLE],
+            "nr_zspages", &movable_nr_zspages))
+        goto err;
+    pthread_mutex_unlock(&fileread_buffer_mutex);
+
+    return movable_nr_zspages;
+err:
+    LOG(ERROR) << "failed to get Movable zspage_nr";
+    pthread_mutex_unlock(&fileread_buffer_mutex);
+
+    return -EINVAL;
+}
+
+static inline uint64_t ceil_div_u64(uint64_t num, uint64_t den)
+{
+    return den ? (num + den - 1) / den : 0;
+}
+
+/* Returns true if the qcom,qvm-zone-balance DT property node exists */
+static inline bool is_zone_balance_kernel_enabled()
+{
+    return (access(ZONE_BALANCE_DT_PATH, F_OK) == 0);
+}
+
+/*
+ * number of blocks in Movable zone required to be plugged-in so that
+ * zram pages will not be migrated out to Normal zone during unplug.
+*/
+static int64_t get_num_blocks_zram()
+{
+    uint64_t num_blocks;
+    uint64_t total_bytes;
+    int64_t nr_zspages;
+
+    nr_zspages = get_movable_zspage_nr();
+    if (nr_zspages <= 0)
+        return nr_zspages;
+
+    total_bytes = nr_zspages * (uint64_t)sys_page_size;
+    num_blocks = ceil_div_u64(total_bytes, (uint64_t)resolution * SIZE_1MB);
+
+    return num_blocks;
+}
+
+static uint64_t get_num_blocks_persistent()
+{
+    uint64_t min_blocks_persistent;
+    int64_t num_blocks_zram;
+
+    /* get min number of blocks required to host zram pages in Movable zone */
+    num_blocks_zram = get_num_blocks_zram();
+
+    min_blocks_persistent = ceil_div_u64((uint64_t)MIN_MOVABLE_SIZE_PERSISTENT_MB, resolution);
+
+    /* adjust min_blocks_persistent to account for zram pages present */
+    if (num_blocks_zram > 0 && !is_zone_balance_kernel_enabled())
+        min_blocks_persistent = std::max((uint64_t)num_blocks_zram, min_blocks_persistent);
+
+    return min_blocks_persistent;
+}
+
+static uint64_t adjust_count_to_remove(uint64_t count_to_remove)
+{
+    uint64_t max_removable, min_blocks_persistent;
+    size_t total_blocks_plugged = 0;
+
+    min_blocks_persistent = get_num_blocks_persistent();
+
+    if(get_total_block_plugin_count(&total_blocks_plugged))
+        return 0;
+
+    /* keep atleast required number of blocks to be persistent */
+    if (total_blocks_plugged <= min_blocks_persistent)
+        return 0;
+
+    max_removable = total_blocks_plugged - min_blocks_persistent;
+
+    return (count_to_remove < max_removable)
+               ? count_to_remove
+               : max_removable;
 }
 
 static inline int new_pressure_event_received()
@@ -827,6 +956,31 @@ static inline int system_allocation_activity(uint64_t pgalloc_old, uint64_t pgal
     return ((pgalloc_new - pgalloc_old) >= PGALLOC_GROWTH_THRESHOLD) ? 1 : 0;
 }
 
+/*
+ * Adaptive idle wait: more blocks plugged means a heavier usecase is
+ * running; wait longer before concluding it has ended.
+ */
+static uint64_t get_idle_wait_time_s()
+{
+    uint64_t chunks = mem_chunks_plugged.load();
+    if (chunks >= 10) return IDLE_WAIT_TIME_S_HEAVY;
+    if (chunks >= 5)  return IDLE_WAIT_TIME_S_MED;
+    return IDLE_WAIT_TIME_S_BASE;
+}
+
+/*
+ * Scale the post-removal hold-off window with the number of blocks
+ * removed.  Each removal triggers kernel page migration, compaction and
+ * zone-watermark updates that cause transient PSI stalls.  A larger
+ * removal batch produces a longer stall storm.
+ * Base: 3 s + 500 ms per block, capped at 8 s.
+ */
+static uint32_t get_holdoff_ms_after_remove(uint64_t blocks_removed)
+{
+    uint32_t ms = 3000 + (uint32_t)(blocks_removed * 500);
+    return std::min(ms, (uint32_t)8000);
+}
+
 void* memtrack_thread_function(void *arg) {
 
     (void)(arg);
@@ -848,7 +1002,7 @@ startover:
         mem_chunks_unplugged = 0;
         clock_gettime(CLOCK_MONOTONIC, &timeout);
         if (!retry_count)
-            timeout.tv_sec += IDLE_WAIT_TIME_S;
+            timeout.tv_sec += (time_t)get_idle_wait_time_s();
         else
             timeout.tv_sec += RETRY_WAIT_TIME_S;
 
@@ -876,7 +1030,6 @@ startover:
             goto startover;
 
         /* didn't receive any new memory pressure events, so time to release memory to PVM */
-        //TODO: add more checks for memory stats such as reclaimable memory, zram etc.
 
         /* take snapshot of memory */
         total_free = get_memsnap_and_total_free(&mem_snap);
@@ -892,12 +1045,37 @@ startover:
 
         count = (total_free / SIZE_1KB) / resolution;
 
-        LOG(DEBUG) << "Count " << count << " mem_chunks_plugged " <<
-                mem_chunks_plugged.load() << " resolution " << resolution <<
-                " MB plugged_memory " << plugged_memory.load() << " MB";
+        /*
+         * Integer floor division can zero out count even when there is a
+         * meaningful reclaimable budget.  Example: total_free=1612 KB with
+         * resolution=2048 KB gives count=0, yet 1 block is safely removable.
+         * If the budget covers at least half a block (resolution/2 KB) and
+         * there are blocks above the persistent floor, allow removing 1 block.
+         * This prevents psi_daemon from getting permanently stuck at the
+         * persistent floor + 1 block after boot or after a usecase ends.
+         */
+        if (count == 0 && total_free >= (resolution * SIZE_1KB / 2)) {
+            uint64_t adj = adjust_count_to_remove(1);
+            if (adj > 0) {
+                count = 1;
+                LOG(INFO) << "Partial budget (" << total_free / SIZE_1KB
+                          << " KB < " << resolution << " MB): allowing 1 block unplug";
+            }
+        }
 
         if (!wake_locked && wake_lock_acquire())
             wake_locked = 1;
+
+        /* update count to unplug based on minimum blocks system needs to have */
+        count = adjust_count_to_remove(count);
+
+        /* cap per-cycle removal to avoid large sudden memory drops that
+         * trigger an immediate PSI storm and re-plugging */
+        count = std::min(count, (uint64_t)MAX_BLOCKS_PER_UNPLUG_CYCLE);
+
+        LOG(INFO) << "count_to_remove: " << count << " mem_chunks_plugged: " <<
+                mem_chunks_plugged.load() << " resolution: " << resolution <<
+                " MB plugged_memory: " << plugged_memory.load() << " MB";
 
         /* first release blocks added by kernel */
         if (get_kernel_plugin_count(&kernel_chunks_plugged) < 0) {
@@ -907,6 +1085,8 @@ startover:
         LOG(INFO) << "kernel_chunks_plugged: " << kernel_chunks_plugged;
 
         kernel_count = std::min(count, kernel_chunks_plugged);
+
+        /*** unplug memory blocks added by kernel ***/
         memory_unplug_request_kernel(kernel_count);
 
         /* get kernel plugin count after write */
@@ -920,33 +1100,75 @@ startover:
             count -= (kernel_chunks_plugged - kernel_count);
 
 release_blocks:
+        /*** unplug memory blocks added by psi-daemon service ***/
         count = std::min(count, mem_chunks_plugged.load());
         LOG(INFO) << "Count after kernel unplug: " << count;
 
-        /*     *** unplugging ***     */
+        /*
+         * Unplug one block at a time.  After each removal wait a short
+         * settling period and re-evaluate whether more blocks should be
+         * removed.  This prevents large sudden drops that trigger an
+         * immediate PSI storm and re-plugging.
+         */
+        {
+            uint64_t max_to_remove = count;
+            while (max_to_remove-- > 0) {
+                /* abort if a new pressure event arrived */
+                if (new_pressure_event_received())
+                    goto startover;
 
-        while(count-- > 0) {
-            res = memory_unplug_request(resolution);
-            if (res) {
-                LOG(ERROR) << "Failed to unplug one memory chunk of " <<
-                        resolution << "MB";
-                continue;
+                res = memory_unplug_request(resolution);
+                if (res) {
+                    LOG(ERROR) << "Failed to unplug one memory chunk of "
+                               << resolution << "MB";
+                    continue;
+                }
+
+                clock_gettime(CLOCK_MONOTONIC, &last_remove_time);
+                last_remove_holdoff_ms = get_holdoff_ms_after_remove(1);
+                movable_pgalloc_last_unplug = get_movable_pgalloc_nr();
+                mem_chunks_unplugged++;
+                plugged_memory -= resolution;
+                mem_chunks_plugged--;
+
+                LOG(INFO) << "Unplugged 1 block (" << resolution
+                          << " MB). Total plugged: " << plugged_memory.load() << " MB";
+
+                if (max_to_remove == 0)
+                    break;
+
+                /*
+                 * No inter-block sleep needed: the holdoff window set by
+                 * last_remove_holdoff_ms already suppresses PSI events
+                 * caused by the removal in psi_mainloop.  Just check for
+                 * a new pressure event and continue immediately.
+                 */
+                if (new_pressure_event_received())
+                    goto startover;
+
+                /* re-evaluate: stop if memory is no longer surplus */
+                total_free = get_memsnap_and_total_free(&mem_snap);
+                if (!total_free)
+                    break;
+                uint64_t new_count = (total_free / SIZE_1KB) / resolution;
+                new_count = adjust_count_to_remove(new_count);
+                new_count = std::min(new_count, (uint64_t)MAX_BLOCKS_PER_UNPLUG_CYCLE);
+                if (new_count == 0) {
+                    LOG(INFO) << "Memory no longer surplus after removal, stopping";
+                    break;
+                }
+                max_to_remove = std::min(max_to_remove, new_count - 1);
             }
-            /* update remove holdoff window */
-            clock_gettime(CLOCK_MONOTONIC, &last_remove_time);
-            movable_pgalloc_last_unplug = get_movable_pgalloc_nr();
-            mem_chunks_unplugged++;
         }
 
-        if (mem_chunks_unplugged)
-            LOG(INFO) << "Unplugged " << mem_chunks_unplugged <<
-                " memory chunks. Total memory unplugged: " <<
-                mem_chunks_unplugged * resolution << " MB";
-        plugged_memory -= (resolution * mem_chunks_unplugged);
-        mem_chunks_plugged -= mem_chunks_unplugged;
-
-        /* update remove holdoff window */
-        clock_gettime(CLOCK_MONOTONIC, &last_remove_time);
+        if (mem_chunks_unplugged) {
+            LOG(INFO) << "Unplugged " << mem_chunks_unplugged
+                      << " memory chunks total. Total memory unplugged: "
+                      << mem_chunks_unplugged * resolution << " MB";
+            /* set holdoff scaled to total blocks removed this cycle */
+            clock_gettime(CLOCK_MONOTONIC, &last_remove_time);
+            last_remove_holdoff_ms = get_holdoff_ms_after_remove(mem_chunks_unplugged);
+        }
 
         /* take memory snapshot after unplugging */
         if (system_memory_snapshot(&mem_snap))
@@ -957,24 +1179,49 @@ release_blocks:
                 mem_snap.movable_free_kb<< " KB)";
 
 retry:
+        if(get_total_block_plugin_count(&count))
+            count = mem_chunks_plugged.load();
+
         /* if there are still blocks being plugged-in, retry and startover */
-        if (mem_chunks_plugged && retry_count < MAX_UNPLUG_RETRY) {
+        if (count > get_num_blocks_persistent() && retry_count < MAX_UNPLUG_RETRY) {
             ++retry_count;
-            LOG(INFO) << "Retrying unplug after " << RETRY_WAIT_TIME_S <<
-                    " seconds (retry attempt: " << retry_count << ")";
-            goto startover;
+            /*
+             * Only retry if there is actually free memory to reclaim.
+             * If total_free is zero the budget formula already determined
+             * the system is too tight to remove any block — retrying will
+             * just spin MAX_UNPLUG_RETRY times doing nothing useful.
+             * Break out now and wait for the next PSI wakeup to re-evaluate.
+             */
+            if (!total_free) {
+                LOG(INFO) << "count_to_remove=0 and no free memory to reclaim. "
+                             "Stopping retries, waiting for next PSI event.";
+                retry_count = 0;
+            } else {
+                LOG(INFO) << "Retrying unplug after " << RETRY_WAIT_TIME_S <<
+                        " seconds (retry attempt: " << retry_count << ")";
+                goto startover;
+            }
         }
         else {
             if (!total_free)
                 LOG(INFO) << "No free memory left to unplug";
+
             if (retry_count == MAX_UNPLUG_RETRY)
                 LOG(INFO) << "Max retry attempt reached for unplugging!!";
-            if (!mem_chunks_plugged)
+
+            if(get_total_block_plugin_count(&count))
+                count = mem_chunks_plugged.load();
+            if (count == 0)
                 LOG(INFO) << "Unplugged all memory!!";
             retry_count = 0;
         }
 
-        //TODO: should we keep checking until all plugged memory is unplugged? goto startover ?
+        /*
+         * Intentionally NOT doing goto startover here unconditionally.
+         * If total_free==0 the system is genuinely tight — no amount of
+         * retrying will free more blocks. The next PSI wakeup will
+         * re-trigger the cycle when conditions change.
+         */
         if(wake_locked && !wake_unlock())
             LOG (ERROR) << "failed to wake unlock";
         else
@@ -1072,7 +1319,7 @@ static inline bool within_remove_holdoff()
     if (elapsed_ms < 0)
         return false;
 
-    return (uint64_t)elapsed_ms < (uint64_t)HOLD_OFF_AFTER_REMOVE_MS;
+    return (uint64_t)elapsed_ms < (uint64_t)last_remove_holdoff_ms;
 }
 
 static void psi_mainloop(void) {
@@ -1208,6 +1455,41 @@ static void notify_wakeup(void) {
     pthread_cond_signal(&thread_execution_cond);
 }
 
+/*
+ * Seconds to wait after psi_daemon starts before firing the boot-settle
+ * unplug cycle.  Boot PSI storms typically last 5-10s; 30s gives the
+ * system enough time to fully settle before we attempt reclaim.
+ */
+#define BOOT_SETTLE_WAIT_S  10
+
+/*
+ * boot_settle_thread — fires one guaranteed unplug cycle after boot.
+ *
+ * Problem: after the boot PSI storm, the system may go quiet with no
+ * further PSI events.  memtrack_thread_function only wakes on
+ * pthread_cond_signal from psi_mainloop, so if no PSI event arrives
+ * after boot the plugged blocks are never reclaimed — until an external
+ * wakeup (user login, adb) happens to resume the system.
+ *
+ * Fix: sleep BOOT_SETTLE_WAIT_S seconds then send one cond_signal to
+ * guarantee memtrack runs at least once after boot has settled.
+ * After that this thread exits — it is a one-shot.
+ */
+void* boot_settle_thread(void* arg) {
+    (void)arg;
+
+    LOG(INFO) << "boot_settle_thread: waiting " << BOOT_SETTLE_WAIT_S
+              << "s for system to settle after boot...";
+
+    sleep(BOOT_SETTLE_WAIT_S);
+
+    LOG(INFO) << "boot_settle_thread: boot settle wait done, "
+                 "triggering initial unplug cycle.";
+    pthread_cond_signal(&thread_execution_cond);
+
+    return NULL;
+}
+
 void* signal_thread(void* arg) {
 
     (void)arg;
@@ -1238,7 +1520,7 @@ void* signal_thread(void* arg) {
 int main(void) {
 
     int i;
-    pthread_t memtrack_thread, sigusr1_thread;
+    pthread_t memtrack_thread, sigusr1_thread, boot_settle_thread_id;
     std::string thresholds;
     char str[LINE_MAX];
     struct memory_snapshot mem_snap;
@@ -1299,6 +1581,13 @@ int main(void) {
     if (pthread_create(&sigusr1_thread, NULL, &signal_thread, NULL)) {
         LOG(ERROR) << "Error creating pthread for SIGUSR1 event tracking";
         return -EINVAL;
+    }
+
+    /* create one-shot thread to trigger unplug after boot settles */
+    if (pthread_create(&boot_settle_thread_id, NULL, &boot_settle_thread, NULL)) {
+        LOG(ERROR) << "Error creating boot_settle_thread — boot-time unplug may not run";
+    } else {
+        pthread_detach(boot_settle_thread_id);
     }
 
     pthread_condattr_destroy(&thread_execution_cond_attr);
